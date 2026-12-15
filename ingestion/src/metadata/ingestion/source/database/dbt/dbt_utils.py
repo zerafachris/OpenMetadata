@@ -972,6 +972,26 @@ def get_data_model_path(manifest_node):
     return datamodel_path
 
 
+def is_dbt_python_model(manifest_node: Any) -> bool:
+    """
+    Return True when the dbt manifest node represents a Python model.
+
+    dbt 1.3+ sets ``language = "python"`` on Python model nodes, while older or
+    partially stripped manifests may only preserve ``.py`` on ``path`` or
+    ``original_file_path``.
+    """
+    language = getattr(manifest_node, "language", None)
+    if language is not None:
+        language_val = getattr(language, "value", language)
+        if isinstance(language_val, str) and language_val.strip().lower() == "python":
+            return True
+    for path_attr in ("original_file_path", "path"):
+        node_path = getattr(manifest_node, path_attr, None)
+        if isinstance(node_path, str) and node_path.strip().lower().endswith(".py"):
+            return True
+    return False
+
+
 def get_snapshot_effective_schema_and_database(
     manifest_node: Any,
 ) -> SnapshotNodeLocation:

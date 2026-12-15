@@ -90,6 +90,7 @@ class DataModelLink(BaseModel):
     table_entity: Table
     datamodel: DataModel
     upstream_table_ids: dict[str, UUID] = Field(default_factory=dict)
+    is_python_model: bool = False
 
 
 class DatabaseServiceTopology(ServiceTopology):

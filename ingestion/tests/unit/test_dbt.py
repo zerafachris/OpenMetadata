@@ -27,13 +27,14 @@ from metadata.generated.schema.entity.data.dashboard import Dashboard
 from metadata.generated.schema.entity.data.glossaryTerm import GlossaryTerm
 from metadata.generated.schema.entity.data.metric import Language
 from metadata.generated.schema.entity.data.mlmodel import MlModel
-from metadata.generated.schema.entity.data.table import Column, DataModel, DataType, Table
+from metadata.generated.schema.entity.data.table import Column, DataModel, DataType, ModelType, Table
 from metadata.generated.schema.entity.domains.domain import Domain
 from metadata.generated.schema.metadataIngestion.workflow import (
     OpenMetadataWorkflowConfig,
 )
 from metadata.generated.schema.tests.basic import TestCaseStatus
 from metadata.generated.schema.type import entityReference
+from metadata.generated.schema.type.basic import SqlQuery
 from metadata.generated.schema.type.entityReference import EntityReference
 from metadata.generated.schema.type.entityReferenceList import EntityReferenceList
 from metadata.generated.schema.type.status import EntityStatus
@@ -47,6 +48,7 @@ from metadata.ingestion.api.models import Either
 from metadata.ingestion.ometa.client import APIError
 from metadata.ingestion.ometa.ometa_api import OpenMetadata
 from metadata.ingestion.ometa.utils import model_str
+from metadata.ingestion.source.database.database_service import DataModelLink
 from metadata.ingestion.source.database.dbt.constants import DbtCommonEnum
 from metadata.ingestion.source.database.dbt.dbt_utils import (
     build_upstream_name_map,
@@ -6057,3 +6059,94 @@ class TestDbtSourceIdentifiers:
         assert source.context.get().dbt_tests[self.SOURCE_KEY + "_freshness"][DbtCommonEnum.UPSTREAM.value] == [
             self.PHYSICAL_FQN
         ]
+
+
+class TestDbtPythonModelSkipsQueryLineage:
+    """Issue #38330: dbt Python models keep compiled code on DataModel.sql and node lineage,
+    but skip SQL query-lineage parsing in create_dbt_query_lineage."""
+
+    PYTHON_CODE = "def model(dbt, session):\n    return dbt.ref('raw_orders')\n"
+    RAW_FQN = "trino_svc.RAW_DB.RAW.raw_orders"
+    PY_MODEL_FQN = "trino_svc.RAW_DB.RAW.py_orders"
+    SQL_MODEL_FQN = "trino_svc.RAW_DB.RAW.stg_orders"
+
+    def test_python_model_by_language_skips_sql_query_lineage_and_preserves_datamodel_and_node_lineage(self):
+        source = TestDbtSourceIdentifiers._source(self.RAW_FQN, self.PY_MODEL_FQN)
+        payload = TestDbtSourceIdentifiers._payload()
+        py_node = dict(payload["nodes"][TestDbtSourceIdentifiers.MODEL_KEY])
+        py_node.update(
+            unique_id="model.jaffle_shop.py_orders",
+            name="py_orders",
+            alias="py_orders",
+            language="python",
+            path="py_orders.py",
+            original_file_path="models/py_orders.py",
+            raw_code=self.PYTHON_CODE,
+            compiled_code=self.PYTHON_CODE,
+        )
+        payload["nodes"] = {"model.jaffle_shop.py_orders": py_node}
+
+        objects = TestDbtSourceIdentifiers._objects(source, payload)
+        links = TestDbtSourceIdentifiers._links(source, objects)
+        py_link = links[self.PY_MODEL_FQN]
+
+        assert py_link.is_python_model is True
+        assert py_link.datamodel.sql.root == self.PYTHON_CODE
+        assert py_link.datamodel.rawSql.root == self.PYTHON_CODE
+        assert py_link.datamodel.upstream == [self.RAW_FQN]
+
+        node_lineage = list(source.create_dbt_lineage(py_link))
+        assert len(node_lineage) == 1
+        assert node_lineage[0].right is not None
+
+        with patch("metadata.ingestion.source.database.dbt.metadata.get_lineage_by_query") as mock_query_lineage:
+            query_lineage = list(source.create_dbt_query_lineage(py_link))
+
+        assert query_lineage == []
+        mock_query_lineage.assert_not_called()
+
+    def test_python_model_fallback_by_py_path_skips_sql_query_lineage(self):
+        source = TestDbtSourceIdentifiers._source(self.RAW_FQN, self.PY_MODEL_FQN)
+        table_entity = Table(
+            id=uuid.uuid4(),
+            name="py_orders",
+            columns=[],
+            fullyQualifiedName=self.PY_MODEL_FQN,
+        )
+        data_model_link = DataModelLink(
+            table_entity=table_entity,
+            is_python_model=False,
+            datamodel=DataModel(
+                modelType=ModelType.DBT,
+                path="models/marts/py_orders.py",
+                sql=SqlQuery(self.PYTHON_CODE),
+                rawSql=SqlQuery(self.PYTHON_CODE),
+            ),
+        )
+
+        with patch("metadata.ingestion.source.database.dbt.metadata.get_lineage_by_query") as mock_query_lineage:
+            query_lineage = list(source.create_dbt_query_lineage(data_model_link))
+
+        assert query_lineage == []
+        mock_query_lineage.assert_not_called()
+
+    def test_sql_model_still_runs_sql_query_lineage(self):
+        source = TestDbtSourceIdentifiers._source(self.RAW_FQN, self.SQL_MODEL_FQN)
+        source.config = SimpleNamespace(
+            serviceName="trino_svc",
+            serviceConnection=SimpleNamespace(
+                root=SimpleNamespace(config=SimpleNamespace(type=SimpleNamespace(value="Trino")))
+            ),
+        )
+        objects = TestDbtSourceIdentifiers._objects(source)
+        links = TestDbtSourceIdentifiers._links(source, objects)
+        sql_link = links[self.SQL_MODEL_FQN]
+
+        assert sql_link.is_python_model is False
+        with patch(
+            "metadata.ingestion.source.database.dbt.metadata.get_lineage_by_query",
+            return_value=[],
+        ) as mock_query_lineage:
+            list(source.create_dbt_query_lineage(sql_link))
+
+        mock_query_lineage.assert_called_once()

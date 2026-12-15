@@ -136,6 +136,7 @@ from metadata.ingestion.source.database.dbt.dbt_utils import (
     get_snapshot_effective_schema_and_database,
     get_source_physical_name,
     is_compiled_only_result,
+    is_dbt_python_model,
     map_dbt_metric_type,
     order_metrics_by_dependency,
     validate_custom_property_value,
@@ -1117,6 +1118,7 @@ class DbtSource(DbtServiceSource):
                         data_model_link = DataModelLink(
                             table_entity=table_entity,
                             upstream_table_ids={node.fqn: node.table_id for node in upstream_nodes if node.table_id},
+                            is_python_model=is_dbt_python_model(manifest_node),
                             datamodel=DataModel(
                                 modelType=ModelType.DBT,
                                 resourceType=resource_type,
@@ -1485,6 +1487,14 @@ class DbtSource(DbtServiceSource):
         """
         Method to process DBT lineage from queries
         """
+        datamodel_path = getattr(data_model_link.datamodel, "path", None) or ""
+        if getattr(data_model_link, "is_python_model", False) or datamodel_path.strip().lower().endswith(".py"):
+            logger.debug(
+                f"Skipping DBT SQL query lineage for Python model: "
+                f"{data_model_link.table_entity.fullyQualifiedName.root}"
+            )
+            return
+
         if data_model_link.datamodel.sql:
             to_entity: Table = data_model_link.table_entity
             logger.debug(f"Processing DBT Query lineage for: {to_entity.fullyQualifiedName.root}")
